@@ -34,6 +34,7 @@ export function savedEntry(session: Session, run?: Run): Entry {
 	return {
 		...session,
 		...modelSettings(session, run),
+		project: session.project ?? run?.project,
 		key: sessionKey(session),
 		href: `/chat?agent=${session.agent}&id=${encodeURIComponent(session.id)}`,
 		updated: Math.max(session.updated, run?.started ?? 0),
@@ -64,6 +65,7 @@ export function sessionList(sessions: Session[], runs: Run[]): Entry[] {
 			id: run.session_id ?? '',
 			title: run.prompt || 'New session',
 			cwd: run.cwd,
+			project: run.project,
 			updated: run.started,
 			href: `/chat?run=${run.id}`,
 			status: run.state,

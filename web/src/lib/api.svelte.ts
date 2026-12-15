@@ -23,6 +23,7 @@ export interface Block {
 export type AgentEvent =
 	| { type: 'session'; session_id: string }
 	| ({ type: 'model' } & ModelInfo)
+	| ({ type: 'usage' } & Usage)
 	| ({ type: 'block' } & Block)
 	| { type: 'delta'; id: string; kind: Kind; text: string }
 	| { type: 'tool_result'; id: string; output: string; error: boolean }
@@ -33,11 +34,60 @@ export interface ModelInfo {
 	effort?: string;
 }
 
-export interface Session extends ModelInfo {
+/** Token counts reported by an agent. Omitted values were not reported. */
+export interface Tokens {
+	/** All input tokens, cached tokens included. */
+	input?: number;
+	/** The part of `input` that the provider read from its cache. */
+	cached?: number;
+	output?: number;
+}
+
+/** Token usage reported by an agent. Each field is optional. */
+export interface Usage {
+	/** The latest model call. `input` is the context that the call used. */
+	last?: Tokens;
+	/** Totals for the run or session, as the agent counts them. */
+	total?: Tokens;
+	/** Size of the context window of the model, in tokens. */
+	context_window?: number;
+}
+
+export interface ToolCall {
+	id: string;
+	name: string;
+	summary: string;
+}
+
+export type PendingKind = 'question' | 'approval';
+
+/** An open question or approval request that the agent reported. */
+export interface Pending extends ToolCall {
+	kind: PendingKind;
+}
+
+export interface Activity {
+	usage?: Usage;
+	current_tool?: ToolCall;
+	pending?: Pending;
+}
+
+export interface Project {
+	root: string;
+	name: string;
+	branch?: string;
+	worktree?: string;
+	git_common_dir?: string;
+}
+
+export interface Session extends ModelInfo, Activity {
 	agent: Agent;
 	id: string;
 	title: string;
 	cwd: string;
+	project?: Project;
+	/** The newest assistant text, on one short line. */
+	last_answer?: string;
 	/** Seconds since the Unix epoch. */
 	updated: number;
 }
@@ -56,17 +106,42 @@ export interface SearchResult {
 	indexing: boolean;
 }
 
-export interface Run extends ModelInfo {
+export interface Run extends ModelInfo, Activity {
 	id: number;
 	agent: Agent;
 	session_id: string | null;
 	cwd: string;
+	project?: Project;
 	prompt: string;
+	mode: Mode;
 	state: RunState;
 	detail?: string;
 	/** Number of transcript events that the session had before this run. */
 	base: number;
 	started: number;
+	finished?: number;
+}
+
+export interface QueuedMessage {
+	id: number;
+	prompt: string;
+	mode: Mode;
+	model?: string;
+	effort?: string;
+	created: number;
+}
+
+export interface MessageQueue {
+	id: number;
+	agent: Agent;
+	session_id: string | null;
+	run_id: number;
+	origin_run_id: number;
+	items: QueuedMessage[];
+	paused: boolean;
+	error?: string | null;
+	/** Loaded after a server restart and not resumed yet. */
+	restored?: boolean;
 }
 
 export type DirMatchKind = 'child' | 'prefix' | 'substring';

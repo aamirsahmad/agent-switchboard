@@ -1,8 +1,12 @@
 <script lang="ts">
 	import './layout.css';
+	import { goto } from '$app/navigation';
+	import { untrack } from 'svelte';
 	import { api, auth } from '#lib/api.svelte.js';
 	import { loadConfig } from '#lib/config.svelte.js';
 	import { directory, watchDirectory } from '#lib/directory.svelte.js';
+	import { notifyFromPage, syncNotifications } from '#lib/notifications.svelte.js';
+	import { sessionTitle } from '#lib/session-actions.svelte.js';
 	import SessionSwitcher from '#lib/components/session-switcher.svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
@@ -25,6 +29,23 @@
 			? navigator.setAppBadge?.(badgeCount)
 			: navigator.clearAppBadge?.();
 		void update?.catch(() => {});
+	});
+
+	$effect(() => {
+		if (!auth.required && directory.entries) {
+			notifyFromPage(directory.attention, (item) => sessionTitle(item.entry.key, item.entry.title));
+		}
+	});
+
+	$effect(() => {
+		if (auth.required) return;
+		untrack(syncNotifications);
+		// A notification click asks an open window to show its chat.
+		const open = (event: MessageEvent) => {
+			if (event.data?.type === 'open' && typeof event.data.url === 'string') void goto(event.data.url);
+		};
+		navigator.serviceWorker?.addEventListener('message', open);
+		return () => navigator.serviceWorker?.removeEventListener('message', open);
 	});
 
 	function shortcut(event: KeyboardEvent) {

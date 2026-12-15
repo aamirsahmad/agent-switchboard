@@ -9,15 +9,16 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::model::{Agent, ModelInfo, flatten};
+use crate::model::{Activity, Agent, ModelInfo, flatten};
 use crate::parse::claude::prompt_text;
-use crate::parse::model_info;
+use crate::parse::{activity, model_info};
+use crate::projects::{Project, Projects};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Session {
@@ -25,8 +26,16 @@ pub struct Session {
     pub id: String,
     pub title: String,
     pub cwd: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<Project>,
     #[serde(flatten)]
     pub model_info: Option<ModelInfo>,
+    /// Usage, current tool, and pending question from the end of the file.
+    #[serde(flatten)]
+    pub activity: Activity,
+    /// The newest assistant text, on one short line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_answer: Option<String>,
     /// Last change, in seconds since the Unix epoch.
     pub updated: u64,
     #[serde(skip)]
@@ -63,21 +72,54 @@ pub struct Store {
     homes: Homes,
     /// Metadata by file path. An entry is valid while (mtime, size) is the same.
     cache: Mutex<HashMap<PathBuf, Cached>>,
+    projects: Projects,
 }
 
 const HEAD: u64 = 512 * 1024;
 const TAIL: u64 = 128 * 1024;
+const PROJECT_BUDGET: Duration = Duration::from_secs(1);
 
 impl Store {
     pub fn new(homes: Homes) -> Store {
         Store {
             homes,
             cache: Mutex::new(HashMap::new()),
+            projects: Projects::default(),
         }
     }
 
     /// All sessions, newest first.
     pub fn list(&self) -> Vec<Session> {
+        let mut out = self.scan();
+        out.sort_by_key(|s| std::cmp::Reverse(s.updated));
+        // Branches can change independently of transcripts. Prioritize recent
+        // directories on a cold cache; later polls fill in any remaining misses.
+        let deadline = Instant::now() + PROJECT_BUDGET;
+        let mut projects = HashMap::new();
+        for session in &mut out {
+            session.project = projects
+                .entry(session.cwd.as_str())
+                .or_insert_with(|| self.projects.get(&session.cwd, deadline))
+                .clone();
+        }
+        out
+    }
+
+    pub fn project(&self, cwd: &str) -> Option<Project> {
+        self.projects.get(cwd, Instant::now() + PROJECT_BUDGET)
+    }
+
+    pub fn find(&self, agent: Agent, id: &str) -> Option<Session> {
+        let mut session = self
+            .scan()
+            .into_iter()
+            .filter(|s| s.agent == agent && s.id == id)
+            .max_by_key(|s| s.updated)?;
+        session.project = self.project(&session.cwd);
+        Some(session)
+    }
+
+    fn scan(&self) -> Vec<Session> {
         let codex_names = codex_names(&self.homes.codex);
         let agy_rows = agy_rows(&self.homes.agy);
         let mut files: Vec<(Agent, PathBuf)> = Vec::new();
@@ -146,14 +188,7 @@ impl Store {
             }
             out.push(session);
         }
-        out.sort_by_key(|s| std::cmp::Reverse(s.updated));
         out
-    }
-
-    pub fn find(&self, agent: Agent, id: &str) -> Option<Session> {
-        self.list()
-            .into_iter()
-            .find(|s| s.agent == agent && s.id == id)
     }
 }
 
@@ -279,7 +314,8 @@ fn read_claude(path: &Path) -> Option<Session> {
             break;
         }
     }
-    let named = tail(path, TAIL).into_iter().rev().find_map(|v| {
+    let end = tail(path, TAIL);
+    let named = end.iter().rev().find_map(|v| {
         v["customTitle"]
             .as_str()
             .or(v["aiTitle"].as_str())
@@ -287,12 +323,16 @@ fn read_claude(path: &Path) -> Option<Session> {
     });
     // A file with no prompt and no title is not a session that you can resume.
     let title = named.or(prompt.map(|p| title_from(&p)))?;
+    let (activity, last_answer) = activity(Agent::Claude, &end);
     Some(Session {
         agent: Agent::Claude,
         model_info: latest_model(Agent::Claude, path),
+        activity,
+        last_answer,
         id,
         title,
-        cwd: cwd?,
+        cwd: cwd.unwrap_or_default(),
+        project: None,
         updated: 0,
         path: path.to_path_buf(),
     })
@@ -316,12 +356,16 @@ fn read_codex(path: &Path) -> Option<Session> {
             None
         }
     });
+    let (activity, last_answer) = activity(Agent::Codex, &tail(path, TAIL));
     Some(Session {
         agent: Agent::Codex,
         model_info: latest_model(Agent::Codex, path),
+        activity,
+        last_answer,
         id: meta["id"].as_str()?.to_string(),
         title: prompt.map_or("(no prompt)".to_string(), |p| title_from(&p)),
-        cwd: meta["cwd"].as_str()?.to_string(),
+        cwd: meta["cwd"].as_str().unwrap_or_default().to_string(),
+        project: None,
         updated: 0,
         path: path.to_path_buf(),
     })
@@ -338,12 +382,16 @@ fn read_agy(path: &Path) -> Option<Session> {
         .split_once("<USER_REQUEST>")
         .and_then(|(_, rest)| rest.split_once("</USER_REQUEST>"))
         .map_or(prompt.as_str(), |(inner, _)| inner);
+    let (activity, last_answer) = activity(Agent::Agy, &tail(path, TAIL));
     Some(Session {
         agent: Agent::Agy,
         model_info: latest_model(Agent::Agy, path),
+        activity,
+        last_answer,
         id,
         title: title_from(text),
         cwd: String::new(),
+        project: None,
         updated: 0,
         path: path.to_path_buf(),
     })
@@ -519,6 +567,11 @@ mod tests {
             let json = serde_json::to_value(session).unwrap();
             assert_eq!(json["model"], model);
             assert_eq!(json["effort"].as_str(), effort);
+            if agent == Agent::Agy {
+                assert!(json.get("project").is_none());
+            } else {
+                assert!(json["project"]["root"].is_string());
+            }
         }
         let mut found: Vec<_> = store
             .list()

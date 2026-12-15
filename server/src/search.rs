@@ -610,8 +610,11 @@ mod tests {
                 let line = serde_json::json!({"type":"user","uuid":id,"message":{"content":text}});
                 fs::write(&path, format!("{line}\n")).unwrap();
                 Session {
+                    project: None,
                     agent: Agent::Claude,
                     model_info: None,
+                    activity: Default::default(),
+                    last_answer: None,
                     id: id.to_string(),
                     title: title.to_string(),
                     cwd: "/tmp/app".to_string(),

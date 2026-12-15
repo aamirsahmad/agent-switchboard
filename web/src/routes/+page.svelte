@@ -1,7 +1,10 @@
 <script lang="ts">
 	import { config, configState } from '#lib/config.svelte.js';
-	import { directory, markSeen } from '#lib/directory.svelte.js';
+	import { DropdownMenu } from 'bits-ui';
+	import { SNOOZE_OPTIONS, type SnoozeOption } from '#lib/attention.js';
+	import { directory, markSeen, setSnooze } from '#lib/directory.svelte.js';
 	import AttentionBell from '#lib/components/attention-bell.svelte';
+	import AttentionList from '#lib/components/attention-list.svelte';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Card from '#lib/components/ui/card/index.js';
@@ -9,15 +12,17 @@
 	import SessionList from './session-list.svelte';
 	import PinButton from './pin-button.svelte';
 	import BellIcon from '@lucide/svelte/icons/bell';
+	import BellOffIcon from '@lucide/svelte/icons/bell-off';
 	import CheckIcon from '@lucide/svelte/icons/check';
 	import PinIcon from '@lucide/svelte/icons/pin';
 	import PlusIcon from '@lucide/svelte/icons/plus';
 	import SearchIcon from '@lucide/svelte/icons/search';
 	import SettingsIcon from '@lucide/svelte/icons/settings';
+	import { isArchived, sessionTitle } from '#lib/session-actions.svelte.js';
 
 	const switchShortcut = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Ctrl K';
 	const entries = $derived(directory.entries ?? []);
-	const pinned = $derived(entries.filter((entry) => config.pinned_sessions.includes(entry.key)));
+	const pinned = $derived(entries.filter((entry) => !isArchived(entry.key) && config.pinned_sessions.includes(entry.key)));
 	const live = $derived(entries.filter((entry) => entry.status === 'running').length);
 </script>
 
@@ -77,8 +82,8 @@
 		{:else}
 			<div class="grid gap-3 md:grid-cols-2 md:gap-4">
 				{#each [
-					{ title: 'Pinned', list: pinned, empty: 'Pin a session to keep it here.', icon: PinIcon, inbox: false },
-					{ title: 'Needs attention', list: directory.attention, empty: 'No new results or failures.', icon: BellIcon, inbox: true }
+					{ title: 'Pinned', count: pinned.length, empty: 'Pin a session to keep it here.', icon: PinIcon, inbox: false },
+					{ title: 'Needs attention', count: directory.attention.length, empty: 'No questions, approvals, results, or failures.', icon: BellIcon, inbox: true }
 				] as group (group.title)}
 					<Card.Root
 						id={group.inbox ? 'attention' : undefined}
@@ -94,39 +99,75 @@
 								</h2>
 							</Card.Title>
 							<Card.Action class="self-center text-sm text-muted-foreground tabular-nums">
-								{#if group.inbox && group.list.length}
-									<Badge class="bg-destructive text-destructive-foreground">{group.list.length}</Badge>
+								{#if group.inbox && group.count}
+									<Badge class="bg-destructive text-destructive-foreground">{group.count}</Badge>
 								{:else if !group.inbox}
-									{group.list.length}
+									{group.count}
 								{/if}
 							</Card.Action>
 						</Card.Header>
 						<Card.Content class="max-h-60 overflow-y-auto px-0 sm:max-h-52">
-							<ul class="divide-y">
-								{#each group.list as entry (entry.key)}
-									<li class="flex items-center gap-1 pr-1 hover:bg-foreground/5">
-										<a class="flex min-w-0 flex-1 items-center gap-2 py-2 pl-3 focus-visible:outline-2 focus-visible:-outline-offset-2" href={entry.href}>
-											<SessionLabel {entry} detail={group.inbox ? entry.run?.detail : undefined} />
-										</a>
-										{#if group.inbox}
-											<Button
-												size="icon"
-												variant="ghost"
-												class="size-10 text-muted-foreground sm:size-8"
-												aria-label={`Mark ${entry.title} as reviewed`}
-												title="Mark as reviewed"
-												onclick={() => entry.run && markSeen(entry.run)}
-											>
-												<CheckIcon />
-											</Button>
-										{:else}
+							{#if group.inbox}
+								<AttentionList items={directory.attention} empty={group.empty}>
+									{#snippet actions({ entry, key })}
+										{@const title = sessionTitle(entry.key, entry.title)}
+										<DropdownMenu.Root>
+											<DropdownMenu.Trigger>
+												{#snippet child({ props })}
+													<Button
+														{...props}
+														size="icon"
+														variant="ghost"
+														class="size-10 text-muted-foreground sm:size-8"
+														aria-label={`Snooze ${title}`}
+														title="Snooze"
+													>
+														<BellOffIcon />
+													</Button>
+												{/snippet}
+											</DropdownMenu.Trigger>
+											<DropdownMenu.Portal>
+												<DropdownMenu.Content
+													align="end"
+													class="z-50 min-w-36 rounded-lg bg-popover p-1 text-popover-foreground shadow-md ring-1 ring-foreground/10"
+												>
+													{#each Object.entries(SNOOZE_OPTIONS) as [option, label] (option)}
+														<DropdownMenu.Item
+															class="flex cursor-default items-center rounded-md px-2 py-1.5 text-sm outline-hidden select-none data-highlighted:bg-accent data-highlighted:text-accent-foreground"
+															onSelect={() => setSnooze(entry.key, option as SnoozeOption)}
+														>
+															{label}
+														</DropdownMenu.Item>
+													{/each}
+												</DropdownMenu.Content>
+											</DropdownMenu.Portal>
+										</DropdownMenu.Root>
+										<Button
+											size="icon"
+											variant="ghost"
+											class="size-10 text-muted-foreground sm:size-8"
+											aria-label={`Mark ${title} as reviewed`}
+											title="Mark as reviewed"
+											onclick={() => markSeen(key)}
+										>
+											<CheckIcon />
+										</Button>
+									{/snippet}
+								</AttentionList>
+							{:else}
+								<ul class="divide-y">
+									{#each pinned as entry (entry.key)}
+										<li class="flex items-center gap-1 pr-1 hover:bg-foreground/5">
+											<a class="flex min-w-0 flex-1 items-center gap-2 py-2 pl-3 focus-visible:outline-2 focus-visible:-outline-offset-2" href={entry.href}>
+												<SessionLabel {entry} />
+											</a>
 											<PinButton {entry} />
-										{/if}
-									</li>
-								{:else}
-									<li class="px-3 py-4 text-sm text-muted-foreground">{group.empty}</li>
-								{/each}
-							</ul>
+										</li>
+									{:else}
+										<li class="px-3 py-4 text-sm text-muted-foreground">{group.empty}</li>
+									{/each}
+								</ul>
+							{/if}
 						</Card.Content>
 					</Card.Root>
 				{/each}

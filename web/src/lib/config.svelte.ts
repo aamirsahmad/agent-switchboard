@@ -1,4 +1,12 @@
-import { api } from '#lib/api.svelte.js';
+import { api, type Agent } from '#lib/api.svelte.js';
+import type { Preset, PresetChange } from '#lib/presets.js';
+import {
+	DEFAULT_EDITORS,
+	isTerminalPreference,
+	normalizeEditors,
+	type EditorId,
+	type TerminalPreference
+} from '#lib/open-in.js';
 import { applyTheme, findTheme, type ThemeId } from '#lib/themes.js';
 
 export interface UserConfig {
@@ -7,10 +15,23 @@ export interface UserConfig {
 	show_tools: boolean;
 	group_tools: boolean;
 	pinned_sessions: string[];
+	/** Suggested model IDs per agent, from the server config file. */
+	models: Record<Agent, string[]>;
+	/** Worktree paths that Switchboard created. */
+	worktrees: string[];
+	/** Saved composer presets per project identity. */
+	presets: Record<string, Preset[]>;
+	/** Preferred terminal app for native desktop launch (`auto` or app ID). */
+	terminal: TerminalPreference;
+	/** Enabled editor deep-link IDs shown in the command palette. */
+	editors: EditorId[];
+	/** Show editor deep links on non-localhost desktop browsers. */
+	remote_editor_links: boolean;
 }
 
-export type ConfigPatch = Partial<Omit<UserConfig, 'pinned_sessions'>> & {
+export type ConfigPatch = Partial<Omit<UserConfig, 'pinned_sessions' | 'models' | 'worktrees' | 'presets'>> & {
 	pin?: { key: string; pinned: boolean };
+	preset?: PresetChange;
 };
 
 export const DEFAULT_CONFIG: UserConfig = {
@@ -18,7 +39,13 @@ export const DEFAULT_CONFIG: UserConfig = {
 	show_thoughts: true,
 	show_tools: true,
 	group_tools: true,
-	pinned_sessions: []
+	pinned_sessions: [],
+	models: { claude: [], codex: [], agy: [] },
+	worktrees: [],
+	presets: {},
+	terminal: 'auto',
+	editors: [...DEFAULT_EDITORS],
+	remote_editor_links: false
 };
 
 export const config = $state<UserConfig>({ ...DEFAULT_CONFIG });
@@ -34,6 +61,16 @@ function assignConfig(next: Partial<UserConfig>) {
 	if (next.show_tools !== undefined) config.show_tools = next.show_tools;
 	if (next.group_tools !== undefined) config.group_tools = next.group_tools;
 	if (next.pinned_sessions !== undefined) config.pinned_sessions = next.pinned_sessions;
+	if (next.models !== undefined) config.models = next.models;
+	if (next.worktrees !== undefined) config.worktrees = next.worktrees;
+	if (next.presets !== undefined) config.presets = next.presets;
+	if (next.terminal !== undefined && isTerminalPreference(next.terminal)) {
+		config.terminal = next.terminal;
+	}
+	if (next.editors !== undefined) config.editors = normalizeEditors(next.editors);
+	if (next.remote_editor_links !== undefined) {
+		config.remote_editor_links = next.remote_editor_links;
+	}
 }
 
 let inFlightLoad: Promise<void> | undefined;

@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 
-use crate::model::{Event, Kind, ToolState, flatten};
+use crate::model::{Event, Kind, Tokens, ToolState, Usage, flatten};
 
 /// Parser for `codex exec --json`. Item IDs start again at `item_0` in each
 /// run, so `prefix` makes them unique.
@@ -26,6 +26,16 @@ impl Live {
                 .unwrap_or_default(),
             "item.started" | "item.updated" | "item.completed" => self
                 .item(&v["item"], kind != "item.completed")
+                .into_iter()
+                .collect(),
+            // `codex exec` reports the totals of the thread.
+            "turn.completed" => tokens(&v["usage"])
+                .map(|total| {
+                    Event::Usage(Usage {
+                        total: Some(total),
+                        ..Default::default()
+                    })
+                })
                 .into_iter()
                 .collect(),
             "turn.failed" | "error" => {
@@ -169,10 +179,27 @@ impl Transcript {
             ("response_item", "function_call_output" | "custom_tool_call_output") => {
                 Some(Event::result(id("call_id"), &flatten(&p["output"]), false))
             }
+            ("event_msg", "token_count") if p["info"].is_object() => {
+                let info = &p["info"];
+                Some(Event::Usage(Usage {
+                    last: tokens(&info["last_token_usage"]),
+                    total: tokens(&info["total_token_usage"]),
+                    context_window: info["model_context_window"].as_u64(),
+                }))
+            }
             _ => None,
         };
         event.into_iter().collect()
     }
+}
+
+/// Codex counts cached tokens as part of `input_tokens`.
+fn tokens(u: &Value) -> Option<Tokens> {
+    Some(Tokens {
+        input: Some(u["input_tokens"].as_u64()?),
+        cached: u["cached_input_tokens"].as_u64(),
+        output: u["output_tokens"].as_u64(),
+    })
 }
 
 fn user(id: String, text: &str) -> Option<Event> {
@@ -223,6 +250,43 @@ mod tests {
                 session_id: "t".into()
             }]
         );
+    }
+
+    #[test]
+    fn usage_from_live_and_saved_events() {
+        let mut p = Live {
+            prefix: "r1:".into(),
+            errors: 0,
+        };
+        let done = json!({"type":"turn.completed","usage":{"input_tokens":50,"cached_input_tokens":20,"output_tokens":3}});
+        let total = Tokens {
+            input: Some(50),
+            cached: Some(20),
+            output: Some(3),
+        };
+        assert_eq!(
+            p.feed(&done),
+            vec![Event::Usage(Usage {
+                total: Some(total.clone()),
+                ..Default::default()
+            })]
+        );
+        let mut t = Transcript::default();
+        let count = json!({"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":50,"cached_input_tokens":20,"output_tokens":3},"last_token_usage":{"input_tokens":30,"cached_input_tokens":0,"output_tokens":1},"model_context_window":1000}}});
+        assert_eq!(
+            t.line(&count),
+            vec![Event::Usage(Usage {
+                last: Some(Tokens {
+                    input: Some(30),
+                    cached: Some(0),
+                    output: Some(1)
+                }),
+                total: Some(total),
+                context_window: Some(1000),
+            })]
+        );
+        let empty = json!({"type":"event_msg","payload":{"type":"token_count","info":null}});
+        assert!(t.line(&empty).is_empty());
     }
 
     #[test]

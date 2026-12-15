@@ -4,10 +4,13 @@
 	import * as Trace from '#lib/components/ui/trace/index.js';
 	import { toolHeadline } from '#lib/tool-summary.js';
 	import CircleIcon from '@lucide/svelte/icons/circle';
+	import { useChatMemory } from '#lib/chat-memory.svelte.js';
 
 	let { blocks }: { blocks: Block[] } = $props();
 
-	let open = $state(false);
+	const memory = useChatMemory();
+	let localOpen = $state(false);
+	const open = $derived(memory?.state.expanded[`tools:${blocks[0]?.id}`] ?? localOpen);
 
 	const activeBlock = $derived(
 		blocks.findLast((b) => b.tool?.state === 'running') ?? blocks.at(-1)
@@ -23,7 +26,10 @@
 </script>
 
 <Trace.Root>
-	<Trace.Collapsible bind:open>
+	<Trace.Collapsible {open} onOpenChange={(value) => {
+		localOpen = value;
+		memory?.setOpen(`tools:${blocks[0]?.id}`, value);
+	}}>
 		<Trace.CollapsibleTrigger>
 			<Trace.Line {status}>
 				<Trace.Icon><CircleIcon class="size-2.5" /></Trace.Icon>

@@ -1,12 +1,18 @@
 //! agent-switchboard: find and control coding-agent sessions from a browser.
 
+mod changes;
 mod config;
 mod dirs;
 mod model;
 mod parse;
+mod projects;
+mod push;
+mod queue;
 mod runs;
 mod search;
 mod sessions;
+mod terminal;
+mod worktrees;
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -34,6 +40,7 @@ use tower_http::services::{ServeDir, ServeFile};
 
 use config::{ConfigPatch, ConfigStore};
 use model::Agent;
+use queue::Queues;
 use runs::{Mode, Runs, Start};
 use search::Search;
 use sessions::{Homes, Store};
@@ -65,6 +72,8 @@ struct Args {
 struct App {
     store: Store,
     runs: Runs,
+    queues: Queues,
+    push: push::Push,
     search: Search,
     config: ConfigStore,
     /// True until the first update of the search index is complete.
@@ -114,9 +123,14 @@ async fn main() -> anyhow::Result<()> {
         None => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?)
             .join(".config/agent-switchboard/config.json"),
     };
+    // Run history and pending queues live next to the config file.
+    let state_dir = config_path.parent().map(PathBuf::from).unwrap_or_default();
+    let (notices, notices_rx) = tokio::sync::mpsc::unbounded_channel();
     let app = Arc::new(App {
         store: Store::new(Homes::from_env()),
-        runs: Runs::default(),
+        runs: Runs::open(state_dir.join("runs.json"))?.with_notices(notices),
+        queues: Queues::open(state_dir.join("queues.json"))?,
+        push: push::Push::open(state_dir.clone())?,
         search: Search::open(&index_dir)?,
         config: ConfigStore::open(config_path)?,
         indexing: AtomicBool::new(true),
@@ -145,16 +159,37 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
+    tokio::spawn(queue::worker(app.clone()));
+    tokio::spawn(push::worker(app.clone(), notices_rx));
     let api = Router::new()
-        .route("/config", get(get_config).post(update_config).put(update_config))
+        .route(
+            "/config",
+            get(get_config).post(update_config).put(update_config),
+        )
         .route("/dirs", get(list_dirs))
+        .route("/project", get(resolve_project))
         .route("/sessions", get(list_sessions))
         .route("/search", get(search_sessions))
         .route("/sessions/{agent}/{id}", get(get_session))
         .route("/sessions/{agent}/{id}/events", get(session_events))
+        .route("/sessions/{agent}/{id}/changes", get(session_changes))
+        .route("/sessions/{agent}/{id}/changes/diff", get(session_diff))
+        .route(
+            "/sessions/{agent}/{id}/open-terminal",
+            post(terminal::open_session),
+        )
         .route("/runs", get(list_runs).post(start_run))
         .route("/runs/{id}/events", get(run_events))
         .route("/runs/{id}/stop", post(stop_run))
+        .route("/queues", get(queue::list).post(queue::enqueue))
+        .route("/queues/{id}", post(queue::update))
+        .route("/terminal/apps", get(terminal::apps))
+        .route("/worktrees", get(worktrees::inspect).post(worktrees::add))
+        .route("/push/key", get(push::public_key))
+        .route(
+            "/push/subscriptions",
+            post(push::subscribe).delete(push::unsubscribe),
+        )
         .layer(middleware::from_fn_with_state(app.clone(), require_token))
         .route("/login", post(login));
     let files = ServeDir::new(&args.web).fallback(ServeFile::new(args.web.join("200.html")));
@@ -334,6 +369,40 @@ async fn get_session(
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
 }
 
+/// Git status of the session's directory. Only a known session's cwd is read.
+async fn session_changes(
+    State(app): AppState,
+    Path((agent, id)): Path<(Agent, String)>,
+) -> Result<Json<Value>, ApiError> {
+    tokio::task::spawn_blocking(move || {
+        let session = app.store.find(agent, &id).ok_or_else(not_found)?;
+        let changes = changes::status(std::path::Path::new(&session.cwd)).map_err(bad)?;
+        Ok(Json(json!(changes)))
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+}
+
+#[derive(Deserialize)]
+struct DiffQuery {
+    /// Path relative to the repository root, from the status list.
+    path: String,
+}
+
+async fn session_diff(
+    State(app): AppState,
+    Path((agent, id)): Path<(Agent, String)>,
+    Query(q): Query<DiffQuery>,
+) -> Result<Json<Value>, ApiError> {
+    tokio::task::spawn_blocking(move || {
+        let session = app.store.find(agent, &id).ok_or_else(not_found)?;
+        let diff = changes::diff(std::path::Path::new(&session.cwd), &q.path).map_err(bad)?;
+        Ok(Json(json!(diff)))
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+}
+
 #[derive(Deserialize)]
 struct Have {
     /// Number of events of the session that the client has.
@@ -399,8 +468,30 @@ async fn session_events(
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
-async fn list_runs(State(app): AppState) -> Json<Value> {
-    Json(json!(app.runs.list()))
+async fn list_runs(State(app): AppState) -> Result<Json<Value>, ApiError> {
+    tokio::task::spawn_blocking(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        let runs: Vec<Value> = app
+            .runs
+            .list()
+            .into_iter()
+            .map(|run| {
+                let project = if std::time::Instant::now() < deadline {
+                    app.store.project(&run.cwd)
+                } else {
+                    None
+                };
+                let mut value = json!(run);
+                if let Some(project) = project {
+                    value["project"] = json!(project);
+                }
+                value
+            })
+            .collect();
+        Json(json!(runs))
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 #[derive(Deserialize)]
@@ -413,36 +504,65 @@ struct StartRun {
     prompt: String,
     #[serde(default)]
     mode: Mode,
+    /// Model ID for the agent. Without it, the agent uses its default.
+    #[serde(default)]
+    model: Option<String>,
+    /// Reasoning effort level for the agent. Without it, the agent uses its default.
+    #[serde(default)]
+    effort: Option<String>,
 }
 
 async fn start_run(
     State(app): AppState,
     Json(body): Json<StartRun>,
 ) -> Result<Json<Value>, ApiError> {
+    let info = app.queues.start_manual(&app, body).await?;
+    Ok(Json(json!(info)))
+}
+
+async fn prepare_run(
+    app: Arc<App>,
+    body: StartRun,
+    queued_after: Option<u64>,
+) -> Result<Start, ApiError> {
     if body.prompt.trim().is_empty() {
         return Err(bad("The prompt is empty."));
+    }
+    if let Some(model) = &body.model {
+        runs::validate_model(model).map_err(bad)?;
+    }
+    if let Some(effort) = &body.effort {
+        runs::validate_effort(body.agent, effort).map_err(bad)?;
     }
     let mut cwd = body.cwd.unwrap_or_default();
     let mut base = 0;
     if let Some(id) = body.session_id.clone() {
         // The ID becomes a command argument. It must not look like an option.
-        if id.starts_with('-') {
+        if id.is_empty() || id.starts_with('-') {
             return Err(bad("The session ID is not valid."));
         }
-        let store = app.clone();
         let agent = body.agent;
-        let found = tokio::task::spawn_blocking(move || {
-            let session = store.store.find(agent, &id)?;
-            let count = parse::transcript(agent, &session.path).map_or(0, |e| e.len());
-            Some((session, count))
+        let (session_cwd, count) = tokio::task::spawn_blocking(move || {
+            let Some(session) = app.store.find(agent, &id) else {
+                return queued_after
+                    .and_then(|previous| app.runs.get(previous))
+                    .and_then(|run| run.resume_fallback(agent, &id))
+                    .ok_or_else(not_found);
+            };
+            let count = match parse::transcript(agent, &session.path) {
+                Ok(events) => events.len(),
+                Err(e) if queued_after.is_some() => {
+                    return Err(bad(format!("Cannot read the transcript: {e}")));
+                }
+                Err(_) => 0,
+            };
+            Ok((session.cwd, count))
         })
         .await
-        .ok()
-        .flatten();
-        let (session, count) = found.ok_or_else(not_found)?;
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
         base = count;
-        if !session.cwd.is_empty() {
-            cwd = session.cwd;
+        if !session_cwd.is_empty() {
+            cwd = session_cwd;
         }
     }
     if cwd.is_empty() {
@@ -454,18 +574,16 @@ async fn start_run(
     if !std::path::Path::new(&cwd).is_dir() {
         return Err(bad(format!("The directory `{cwd}` does not exist.")));
     }
-    let start = Start {
+    Ok(Start {
         agent: body.agent,
         session_id: body.session_id,
         cwd,
         prompt: body.prompt,
         mode: body.mode,
+        model: body.model,
+        effort: body.effort,
         base,
-    };
-    app.runs
-        .start(start)
-        .map(|info| Json(json!(info)))
-        .map_err(|e| (StatusCode::CONFLICT, e))
+    })
 }
 
 /// Server-sent events of one run. The event ID is the event index, so the
@@ -481,28 +599,42 @@ async fn run_events(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<usize>().ok())
         .map_or(0, |n| n.saturating_add(1));
+    Ok(Sse::new(run_stream(run, start)).keep_alive(KeepAlive::default()))
+}
+
+fn run_stream(
+    run: Arc<runs::Run>,
+    start: usize,
+) -> impl Stream<Item = Result<SseEvent, Infallible>> {
     let rx = run.subscribe();
-    let stream = stream::unfold((run, start, rx), |(run, index, mut rx)| async move {
-        loop {
-            // Read the flag first: no events come after the run is finished.
-            let finished = run.finished();
-            if let Some(event) = run.event(index) {
-                let sse = SseEvent::default()
-                    .id(index.to_string())
-                    .json_data(&event)
-                    .ok()?;
-                return Some((Ok(sse), (run, index + 1, rx)));
+    stream::unfold(
+        (run, start, rx, false),
+        |(run, index, mut rx, caught_up)| async move {
+            loop {
+                // Read the flag first: no events come after the run is finished.
+                let finished = run.finished();
+                if let Some(event) = run.event(index) {
+                    let sse = SseEvent::default()
+                        .id(index.to_string())
+                        .json_data(&event)
+                        .ok()?;
+                    return Some((Ok(sse), (run, index + 1, rx, caught_up)));
+                }
+                // Separate transport event: older clients ignore it, and it consumes no event ID.
+                if !caught_up {
+                    let sse = SseEvent::default().event("caught_up").data("ready");
+                    return Some((Ok(sse), (run, index, rx, true)));
+                }
+                if finished || rx.changed().await.is_err() {
+                    return None;
+                }
             }
-            if finished || rx.changed().await.is_err() {
-                return None;
-            }
-        }
-    });
-    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+        },
+    )
 }
 
 async fn stop_run(State(app): AppState, Path(id): Path<u64>) -> Result<Json<Value>, ApiError> {
-    app.runs.get(id).ok_or_else(not_found)?.stop();
+    app.queues.stop(&app.runs, id)?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -533,4 +665,22 @@ async fn list_dirs(Query(params): Query<DirsQuery>) -> Result<Json<Value>, ApiEr
         .await
         .map_err(|e| bad(format!("Cannot read directories: {e}")))?;
     Ok(Json(json!(suggestions)))
+}
+
+async fn resolve_project(
+    State(app): AppState,
+    Query(params): Query<DirsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let trimmed = params.q.trim();
+    if trimmed.is_empty() {
+        return Ok(Json(json!(null)));
+    }
+    let cwd = match std::env::var_os("HOME") {
+        Some(home) => dirs::normalize_cwd(trimmed, std::path::Path::new(&home)),
+        None => trimmed.to_owned(),
+    };
+    let project = tokio::task::spawn_blocking(move || app.store.project(&cwd))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!(project)))
 }

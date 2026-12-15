@@ -12,13 +12,20 @@
 	import TerminalIcon from '@lucide/svelte/icons/terminal';
 	import WrenchIcon from '@lucide/svelte/icons/wrench';
 	import { Streamdown } from 'svelte-streamdown';
+	import { useChatMemory } from '#lib/chat-memory.svelte.js';
 
-	let { block }: { block: Block } = $props();
+	let { block, forceOpen = false }: { block: Block; forceOpen?: boolean } = $props();
+	const memory = useChatMemory();
 
 	// `undefined` until the user opens or closes the block.
 	let userOpen = $state<boolean>();
 	// Reasoning is open while it streams. Tools are closed.
-	const open = $derived(userOpen ?? (block.kind === 'reasoning' && block.streaming));
+	const open = $derived(forceOpen || (memory?.state.expanded[block.id] ?? userOpen ??
+		(block.kind === 'reasoning' && block.streaming)));
+	function setOpen(value: boolean) {
+		userOpen = value;
+		memory?.setOpen(block.id, value);
+	}
 
 	const input = $derived((block.tool?.input ?? {}) as Record<string, unknown>);
 	const command = $derived(toolCommand(block.tool));
@@ -52,7 +59,7 @@
 	</div>
 {:else if block.kind === 'reasoning'}
 	<Trace.Root>
-		<Trace.Collapsible {open} onOpenChange={(v) => (userOpen = v)}>
+		<Trace.Collapsible {open} onOpenChange={setOpen}>
 			<Trace.CollapsibleTrigger>
 				<Trace.Line status={block.streaming ? 'running' : undefined}>
 					<Trace.Icon><BrainIcon /></Trace.Icon>
@@ -65,7 +72,7 @@
 {:else if block.kind === 'tool' && block.tool}
 	{@const tool = block.tool}
 	<Trace.Root>
-		<Trace.Collapsible {open} onOpenChange={(v) => (userOpen = v)}>
+		<Trace.Collapsible {open} onOpenChange={setOpen}>
 			<Trace.CollapsibleTrigger>
 				<Trace.Line status={tool.state === 'done' ? undefined : tool.state}>
 					<Trace.Icon><ToolIcon /></Trace.Icon>

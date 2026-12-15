@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
-use crate::model::{Event, Kind, ToolState, flatten};
+use crate::model::{Event, Kind, Tokens, ToolState, Usage, flatten};
 
 /// Get the prompt that the user typed. Returns `None` for text that Claude
 /// Code wrote itself. A slash command becomes `/name args`.
@@ -46,6 +46,8 @@ pub struct Live {
     current: HashMap<String, String>,
     /// Messages that arrived as stream events. Their final copy is ignored.
     streamed: HashSet<String>,
+    /// Model of the latest main-thread message. Selects the context window.
+    model: String,
 }
 
 impl Live {
@@ -62,22 +64,42 @@ impl Live {
                 .unwrap_or_default(),
             "stream_event" => self.stream(parent, &v["event"]),
             "assistant" => {
-                let id = v["message"]["id"].as_str().unwrap_or("");
-                if self.streamed.contains(id) {
-                    return Vec::new();
+                let mut out = Vec::new();
+                if parent.is_empty() {
+                    if let Some(model) = v["message"]["model"].as_str() {
+                        self.model = model.to_string();
+                    }
+                    out.extend(message_usage(&v["message"]));
                 }
-                let base = v["uuid"].as_str().unwrap_or(id);
-                assistant_blocks(base, &v["message"]["content"])
+                let id = v["message"]["id"].as_str().unwrap_or("");
+                if !self.streamed.contains(id) {
+                    let base = v["uuid"].as_str().unwrap_or(id);
+                    out.extend(assistant_blocks(base, &v["message"]["content"]));
+                }
+                out
             }
             "user" => tool_results(&v["message"]["content"]),
-            "result" if v["is_error"] == true => {
-                let text = v["result"].as_str().unwrap_or("The run failed.");
-                vec![Event::block(
-                    format!("result:{}", v["uuid"].as_str().unwrap_or("")),
-                    Kind::Notice,
-                    text,
-                    false,
-                )]
+            "result" => {
+                let mut out = Vec::new();
+                let total = tokens(&v["usage"]);
+                let context_window = v["modelUsage"][&self.model]["contextWindow"].as_u64();
+                if total.is_some() || context_window.is_some() {
+                    out.push(Event::Usage(Usage {
+                        last: None,
+                        total,
+                        context_window,
+                    }));
+                }
+                if v["is_error"] == true {
+                    let text = v["result"].as_str().unwrap_or("The run failed.");
+                    out.push(Event::block(
+                        format!("result:{}", v["uuid"].as_str().unwrap_or("")),
+                        Kind::Notice,
+                        text,
+                        false,
+                    ));
+                }
+                out
             }
             _ => Vec::new(),
         }
@@ -162,6 +184,32 @@ impl Live {
     }
 }
 
+/// Claude counts cache reads and cache writes apart from `input_tokens`.
+fn tokens(u: &Value) -> Option<Tokens> {
+    let n = |key: &str| u[key].as_u64();
+    let cached = n("cache_read_input_tokens");
+    Some(Tokens {
+        input: Some(
+            n("input_tokens")?
+                + cached.unwrap_or(0)
+                + n("cache_creation_input_tokens").unwrap_or(0),
+        ),
+        cached,
+        output: n("output_tokens"),
+    })
+}
+
+/// Usage of the API call that made an assistant message.
+fn message_usage(message: &Value) -> Option<Event> {
+    if message["model"] == "<synthetic>" {
+        return None;
+    }
+    Some(Event::Usage(Usage {
+        last: Some(tokens(&message["usage"])?),
+        ..Default::default()
+    }))
+}
+
 fn assistant_blocks(base: &str, content: &Value) -> Vec<Event> {
     let mut out = Vec::new();
     for (i, b) in content.as_array().into_iter().flatten().enumerate() {
@@ -217,7 +265,11 @@ pub fn transcript_line(v: &Value) -> Vec<Event> {
     let uuid = v["uuid"].as_str().unwrap_or("");
     let content = &v["message"]["content"];
     match v["type"].as_str().unwrap_or("") {
-        "assistant" => assistant_blocks(uuid, content),
+        "assistant" => {
+            let mut out: Vec<Event> = message_usage(&v["message"]).into_iter().collect();
+            out.extend(assistant_blocks(uuid, content));
+            out
+        }
         "user" => {
             let mut out = tool_results(content);
             if v["isMeta"] != true {
@@ -302,6 +354,40 @@ mod tests {
             )
         );
         assert_eq!(ev[2], Event::result("t1", "a.txt", false));
+    }
+
+    #[test]
+    fn reports_usage_and_context_window() {
+        let usage = json!({"input_tokens":2,"cache_creation_input_tokens":30,"cache_read_input_tokens":100,"output_tokens":7});
+        let ev = feed_all(&[
+            json!({"type":"assistant","parent_tool_use_id":null,"uuid":"u1","message":{"id":"m1","model":"claude-x","usage":usage,"content":[]}}),
+            json!({"type":"assistant","parent_tool_use_id":"t9","uuid":"u2","message":{"id":"m2","model":"claude-sub","usage":usage,"content":[]}}),
+            json!({"type":"result","is_error":false,"usage":{"input_tokens":5,"output_tokens":9},"modelUsage":{"claude-x":{"contextWindow":200000},"claude-sub":{"contextWindow":1}}}),
+        ]);
+        assert_eq!(
+            ev,
+            vec![
+                Event::Usage(Usage {
+                    last: Some(Tokens {
+                        input: Some(132),
+                        cached: Some(100),
+                        output: Some(7)
+                    }),
+                    ..Default::default()
+                }),
+                Event::Usage(Usage {
+                    last: None,
+                    total: Some(Tokens {
+                        input: Some(5),
+                        cached: None,
+                        output: Some(9)
+                    }),
+                    context_window: Some(200000)
+                }),
+            ]
+        );
+        let synthetic = json!({"type":"assistant","uuid":"s","message":{"model":"<synthetic>","usage":{"input_tokens":0},"content":[]}});
+        assert!(transcript_line(&synthetic).is_empty());
     }
 
     #[test]

@@ -8,6 +8,8 @@ declare global {
 		interface PageState {
 			/** Key of the open chat. Keeps the chat when its address changes. */
 			chat?: string;
+			/** Keys of the compare panes. Keep each pane when its address changes. */
+			compare?: { a?: string; b?: string };
 		}
 		// interface Platform {}
 	}

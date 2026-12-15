@@ -20,6 +20,22 @@ test('only the latest run determines status, scoped to both session ID and agent
 	assert.equal(idle.status, 'idle');
 });
 
+test('the homepage list is newest-first across agents, projects and unsaved runs', () => {
+	const entries = sessionList([
+		{ ...session, id: 'old', cwd: '/one', updated: 10 },
+		{ ...session, agent: 'claude', id: 'new', cwd: '/two', updated: 40 },
+		{ ...session, agent: 'agy', id: 'middle', cwd: '/three', updated: 20 },
+		{ ...session, id: 'resumed', cwd: '/one', updated: 5 }
+	], [
+		{ ...run, id: 5, session_id: 'resumed', started: 50 },
+		{ ...run, id: 4, session_id: null, started: 30 }
+	]);
+	assert.deepEqual(entries.map((entry) => entry.key), [
+		'codex:resumed', 'claude:new', 'run:4', 'agy:middle', 'codex:old'
+	]);
+	assert.deepEqual(entries.map((entry) => entry.updated), [50, 40, 30, 20, 10]);
+});
+
 test('runs with no session ID stay distinct and can be opened before a transcript exists', () => {
 	const entries = sessionList([], [
 		{ ...run, session_id: null },
@@ -36,6 +52,14 @@ test('the session replaces a run-only row without changing its pin key', () => {
 	assert.equal(saved.length, 1);
 	assert.equal(saved[0].key, pending[0].key);
 	assert.equal(saved[0].status, 'done');
+});
+
+test('new runs retain repository metadata before a transcript exists', () => {
+	const project = { root: '/repo', name: 'repo', git_common_dir: '/repo/.git', worktree: '/feature', branch: 'feature' };
+	const pending = sessionList([], [{ ...run, session_id: null, project }]);
+	assert.deepEqual(pending[0].project, project);
+	const saved = sessionList([session], [{ ...run, project }]);
+	assert.deepEqual(saved[0].project, project);
 });
 
 test('live model settings supersede the previous turn without inheriting its effort', () => {

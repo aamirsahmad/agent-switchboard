@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 
 use serde_json::Value;
 
-use crate::model::{Event, Kind, ToolState};
+use crate::model::{Event, Kind, Tokens, ToolState, Usage};
 
 /// Parser for `agy -p --output-format stream-json`.
 pub struct Live {
@@ -153,6 +153,18 @@ impl Transcript {
             }
             "PLANNER_RESPONSE" => {
                 let mut out = Vec::new();
+                // agy counts cache reads apart from `input_tokens`.
+                if let Some(input) = v["input_tokens"].as_u64() {
+                    let cached = v["cache_read_tokens"].as_u64();
+                    out.push(Event::Usage(Usage {
+                        last: Some(Tokens {
+                            input: Some(input + cached.unwrap_or(0)),
+                            cached,
+                            output: v["output_tokens"].as_u64(),
+                        }),
+                        ..Default::default()
+                    }));
+                }
                 if let Some(t) = v["thinking"].as_str().filter(|t| !t.trim().is_empty()) {
                     out.push(Event::block(
                         format!("a{step}:think"),
@@ -244,6 +256,18 @@ mod tests {
                 None,
                 ToolState::Running
             )]
+        );
+        let usage = json!({"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","content":"","input_tokens":30,"cache_read_tokens":70,"output_tokens":5});
+        assert_eq!(
+            t.line(&usage),
+            vec![Event::Usage(Usage {
+                last: Some(Tokens {
+                    input: Some(100),
+                    cached: Some(70),
+                    output: Some(5)
+                }),
+                ..Default::default()
+            })]
         );
         let result = json!({"step_index":2,"source":"MODEL","type":"GENERIC","content":"Created At: x\nCompleted At: y\nclean"});
         assert_eq!(t.line(&result), vec![Event::result("a1:0", "clean", false)]);

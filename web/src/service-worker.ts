@@ -3,6 +3,7 @@
 // opens without a network. API calls always go to the network.
 import { version } from '$app/env';
 import { assets, immutable } from '$app/manifest';
+import { sameChat } from './lib/notifications.js';
 
 const sw = self as unknown as ServiceWorkerGlobalScope;
 const CACHE = `shell-${version}`;
@@ -47,6 +48,50 @@ sw.addEventListener('fetch', (event) => {
 				if (shell) return shell;
 				throw error;
 			}
+		})()
+	);
+});
+
+interface PushPayload {
+	title: string;
+	body: string;
+	url: string;
+	tag: string;
+}
+
+const windows = () => sw.clients.matchAll({ type: 'window', includeUncontrolled: true });
+
+sw.addEventListener('push', (event) => {
+	const data = (event.data?.json() ?? {}) as Partial<PushPayload>;
+	const url = data.url ?? '/';
+	event.waitUntil(
+		(async () => {
+			// The user already watches this chat.
+			const open = await windows();
+			if (open.some((c) => c.focused && c.visibilityState === 'visible' && sameChat(c.url, url))) return;
+			await sw.registration.showNotification(data.title || 'Agent Switchboard', {
+				body: data.body,
+				tag: data.tag,
+				data: { url }
+			});
+		})()
+	);
+});
+
+sw.addEventListener('notificationclick', (event) => {
+	event.notification.close();
+	const url = new URL(event.notification.data?.url ?? '/', sw.location.origin).href;
+	event.waitUntil(
+		(async () => {
+			const open = await windows();
+			const client = open.find((c) => sameChat(c.url, url)) ?? open[0];
+			if (!client) {
+				await sw.clients.openWindow(url);
+				return;
+			}
+			await client.focus();
+			// The page opens the chat without a reload.
+			if (!sameChat(client.url, url)) client.postMessage({ type: 'open', url });
 		})()
 	);
 });
