@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+		<meta name="text-scale" content="scale" />
+		<meta name="theme-color" content="#ffffff" />
+		<meta name="apple-mobile-web-app-capable" content="yes" />
+		<meta name="apple-mobile-web-app-title" content="Switchboard" />
+		<link rel="manifest" href="/manifest.webmanifest" />
+		<link rel="icon" href="/icon.svg" type="image/svg+xml" />
+		<link rel="apple-touch-icon" href="/icon-180.png" />
+		<title>Agent Switchboard</title>
+		<script>
+			// Restore cached theme before first paint, falling back to system scheme.
+			(() => {
+				const root = document.documentElement;
+				const meta = document.querySelector('meta[name="theme-color"]');
+				const dark = matchMedia('(prefers-color-scheme: dark)');
+				const applySystem = () => {
+					root.classList.toggle('dark', dark.matches);
+					if (meta) meta.setAttribute('content', dark.matches ? '#0a0a0a' : '#ffffff');
+				};
+				let cached = null;
+				try {
+					const raw = localStorage.getItem('sb_theme_cache');
+					if (raw) cached = JSON.parse(raw);
+				} catch {}
+				if (cached && cached.vars && typeof cached.vars === 'object') {
+					for (const [k, v] of Object.entries(cached.vars)) {
+						if (typeof v === 'string') root.style.setProperty(k, v);
+					}
+					root.classList.toggle('dark', !cached.light);
+					if (meta && typeof cached.bg === 'string') meta.setAttribute('content', cached.bg);
+				} else {
+					applySystem();
+				}
+				dark.addEventListener('change', () => {
+					try {
+						if (localStorage.getItem('sb_theme_cache')) return;
+					} catch {}
+					applySystem();
+				});
+			})();
+		</script>
+		%sveltekit.head%
+	</head>
+	<body data-sveltekit-preload-data="off">
+		<div style="display: contents">%sveltekit.body%</div>
+	</body>
+</html>
