@@ -13,9 +13,14 @@
 		type Session
 	} from '#lib/api.svelte.js';
 	import AgentDot from '#lib/components/agent-dot.svelte';
+	import AttentionBell from '#lib/components/attention-bell.svelte';
+	import ModelLabel from '#lib/components/model-label.svelte';
+	import { modelSettings } from '#lib/sessions.js';
 	import BlockView from '#lib/components/block-view.svelte';
 	import Composer from '#lib/components/composer.svelte';
 	import ScrollEnd from '#lib/components/scroll-end.svelte';
+	import SessionStatus from '#lib/components/session-status.svelte';
+	import { directory, markSeen } from '#lib/directory.svelte.js';
 	import ToolGroup from '#lib/components/tool-group.svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as MessageScroller from '#lib/components/ui/message-scroller/index.js';
@@ -46,6 +51,16 @@
 	let error = $state('');
 	/** ID of the run in progress, if there is one. */
 	let running = $state<number>();
+	let latest = $state<Run>();
+	let transcript = $state.raw<Session>();
+	const model = $derived.by(() => {
+		const entry = directory.entries?.find((e) =>
+			sessionId ? e.agent === agent && e.id === sessionId : e.run?.id === props.runId
+		);
+		const saved = entry?.model && (!transcript || entry.updated >= transcript.updated)
+			? entry : transcript;
+		return modelSettings(saved, latest);
+	});
 	let stopping = $state(false);
 	let forceStop = $state(false);
 	let stopped = $state(false);
@@ -69,6 +84,7 @@
 
 	/** Show a saved session. */
 	function show(data: Saved) {
+		transcript = data.session;
 		title = data.session.title;
 		cwd = data.session.cwd;
 		const list: Block[] = [];
@@ -133,7 +149,7 @@
 	}
 
 	/** Read the events of a run. The browser connects again if the connection drops. */
-	function attach(run: number) {
+	function attach(run: Run) {
 		if (destroyed) return;
 		source?.close();
 		watcher?.close();
@@ -141,10 +157,15 @@
 		saved = undefined;
 		clearStopState();
 		stopped = false;
-		running = run;
-		source = new EventSource(`/api/runs/${run}/events`);
+		latest = run;
+		running = run.id;
+		source = new EventSource(`/api/runs/${run.id}/events`);
 		source.onmessage = (message) => {
 			const event = JSON.parse(message.data) as AgentEvent;
+			if (event.type === 'model') {
+				latest = { ...run, model: event.model, effort: event.effort };
+				return;
+			}
 			applyEvent(blocks, index, event);
 			changes++;
 			if (event.type === 'session' && agent && event.session_id !== sessionId) {
@@ -154,6 +175,7 @@
 				replaceState(url, { chat: untrack(() => props.chatKey) });
 			}
 			if (event.type === 'status' && event.state !== 'running') {
+				latest = { ...(latest ?? run), state: event.state };
 				if (event.state === 'error') error = event.detail ?? 'The agent stopped with an error.';
 				if (event.state === 'stopped') stopped = true;
 				finish(event.state === 'error');
@@ -163,6 +185,7 @@
 			// CLOSED means that the server refused the stream, for example after a restart.
 			if (source?.readyState === EventSource.CLOSED) {
 				error = 'The connection to the run was lost. Load the page again.';
+				latest = undefined;
 				finish();
 			}
 		};
@@ -179,6 +202,7 @@
 	async function load() {
 		try {
 			const runs = await api<Run[]>('/runs');
+			if (destroyed) return;
 			const mine = runs.find((r) => r.id === props.runId);
 			agent ??= mine?.agent ?? null;
 			sessionId ??= mine?.session_id ?? null;
@@ -189,9 +213,8 @@
 			let active: Run | undefined;
 			let data = null as Saved | null;
 			if (sessionId) {
-				active = runs.find(
-					(r) => r.state === 'running' && r.agent === agent && r.session_id === sessionId
-				);
+				latest = runs.find((r) => r.agent === agent && r.session_id === sessionId);
+				if (latest?.state === 'running') active = latest;
 				// While a run is in progress, the run supplies the events after `base`.
 				const limit = active ? `?limit=${active.base}` : '';
 				const path = `/sessions/${agent}/${encodeURIComponent(sessionId)}${limit}`;
@@ -201,14 +224,28 @@
 			}
 			// With no saved session, the run has all the events: also after it ended.
 			active ??= data ? undefined : mine;
-			if (active) attach(active.id);
-			else watch();
+			if (active) attach(active);
+			else {
+				if (latest?.state === 'error') error = latest.detail ?? 'The last run failed.';
+				watch();
+			}
 		} catch (e) {
 			error = (e as Error).message;
 		} finally {
 			loading = false;
 		}
 	}
+
+	$effect(() => {
+		const run = latest;
+		if (loading || directory.switcher || !run || !['done', 'error'].includes(run.state)) return;
+		const acknowledge = () => {
+			if (!document.hidden) untrack(() => markSeen(run));
+		};
+		acknowledge();
+		document.addEventListener('visibilitychange', acknowledge);
+		return () => document.removeEventListener('visibilitychange', acknowledge);
+	});
 
 	$effect(() => {
 		untrack(load);
@@ -232,7 +269,7 @@
 		stopped = false;
 		try {
 			const run = await api<Run>('/runs', { agent, session_id: sessionId, cwd, prompt, mode });
-			attach(run.id);
+			attach(run);
 			// Go to the end, also if the user looked at earlier messages.
 			toEnd?.();
 			return true;
@@ -276,6 +313,7 @@
 
 	function onKeyDown(e: KeyboardEvent) {
 		if (
+			!directory.switcher &&
 			running !== undefined &&
 			e.ctrlKey &&
 			!e.metaKey &&
@@ -339,16 +377,24 @@
 <svelte:window onkeydown={onKeyDown} />
 
 <main class="flex h-dvh flex-col">
-	<header class="flex items-center gap-2 border-b px-2 pt-[calc(env(safe-area-inset-top)+0.5rem)] pb-2">
+	<header class="flex flex-wrap items-center gap-2 border-b px-2 pt-[calc(env(safe-area-inset-top)+0.5rem)] pb-2">
 		<Button href="/" variant="ghost" size="icon-sm" aria-label="Back to sessions"><ArrowLeftIcon /></Button>
 		<div class="flex min-w-0 flex-1 flex-col">
-			<h1 class="truncate text-sm font-medium">{title || 'New session'}</h1>
+			<div class="flex items-center gap-2">
+				<h1 class="line-clamp-2 text-sm font-medium wrap-anywhere sm:line-clamp-1">{title || 'New session'}</h1>
+				{#if !loading}
+					<span class="hidden sm:contents">
+						<SessionStatus status={running !== undefined ? 'running' : latest?.state ?? 'idle'} />
+					</span>
+				{/if}
+			</div>
 			<p class="flex items-center gap-1.5 truncate text-xs text-muted-foreground">
 				{#if agent}<AgentDot {agent} pulse={running !== undefined} />{/if}
 				<span class="truncate">{agentName}{cwd ? ` · ${shortPath(cwd)}` : ''}</span>
 			</p>
 		</div>
 		<div class="flex shrink-0 items-center gap-1">
+			<AttentionBell />
 			<Button
 				variant={config.show_thoughts ? 'secondary' : 'ghost'}
 				size="icon-sm"
@@ -375,6 +421,14 @@
 				<SettingsIcon />
 			</Button>
 		</div>
+		{#if !loading}
+			<div class="flex w-full items-center gap-2 px-1 sm:pl-9">
+				<span class="contents sm:hidden">
+					<SessionStatus status={running !== undefined ? 'running' : latest?.state ?? 'idle'} />
+				</span>
+				<ModelLabel info={model} full />
+			</div>
+		{/if}
 	</header>
 
 	<MessageScroller.Provider autoScroll>

@@ -47,11 +47,20 @@ pub enum RunState {
     Stopped,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ModelInfo {
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     /// The agent reported its own session ID.
     Session { session_id: String },
+    /// Metadata for the current run, not a transcript block.
+    Model(ModelInfo),
     /// Create or replace the block with this ID.
     Block {
         id: String,

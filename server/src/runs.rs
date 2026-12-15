@@ -15,7 +15,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
 
-use crate::model::{Agent, Event, Kind, RunState};
+use crate::model::{Agent, Event, Kind, ModelInfo, RunState};
 use crate::parse::Live;
 
 const STOP_NONE: u8 = 0;
@@ -47,6 +47,10 @@ pub struct RunInfo {
     pub cwd: String,
     pub prompt: String,
     pub state: RunState,
+    #[serde(flatten)]
+    pub model_info: Option<ModelInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     /// Number of transcript events that the session had before this run.
     pub base: usize,
     pub started: u64,
@@ -95,11 +99,24 @@ impl Run {
         if let Event::Session { session_id } = &event {
             self.info.lock().unwrap().session_id = Some(session_id.clone());
         }
+        if let Event::Model(model) = &event {
+            let mut info = self.info.lock().unwrap();
+            if let Some(previous) = &info.model_info
+                && previous.model == model.model
+            {
+                // A streamed message may repeat the model but omit the init effort.
+                if model.effort.is_none() || previous.effort == model.effort {
+                    return;
+                }
+            }
+            info.model_info = Some(model.clone());
+        }
         self.events.lock().unwrap().push(event);
         self.changed.send_replace(());
     }
 
     fn finish(&self, state: RunState, detail: Option<String>) {
+        self.info.lock().unwrap().detail = detail.clone();
         self.push(Event::Status { state, detail });
         self.info.lock().unwrap().state = state;
         self.changed.send_replace(());
@@ -250,6 +267,8 @@ impl Runs {
                 cwd: start.cwd.clone(),
                 prompt: start.prompt.clone(),
                 state: RunState::Running,
+                model_info: None,
+                detail: None,
                 base: start.base,
                 started: SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -584,7 +603,8 @@ mod tests {
         std::fs::write(
             &script,
             "#!/bin/sh\ncat >/dev/null\n\
-             echo '{\"type\":\"thread.started\",\"thread_id\":\"t1\"}'\n\
+             echo '{\"type\":\"thread.started\",\"thread_id\":\"t1\",\"model\":\"test-model\",\"reasoning_effort\":\"high\"}'\n\
+             echo '{\"type\":\"turn.started\",\"model\":\"test-model\"}'\n\
              echo '{\"type\":\"item.completed\",\"item\":{\"id\":\"item_0\",\"type\":\"agent_message\",\"text\":\"pong\"}}'\n",
         )
         .unwrap();
@@ -617,6 +637,10 @@ mod tests {
                 Event::Session {
                     session_id: "t1".into()
                 },
+                Event::Model(ModelInfo {
+                    model: "test-model".into(),
+                    effort: Some("high".into()),
+                }),
                 Event::block("r1:item_0", Kind::Text, "pong", false),
                 Event::Status {
                     state: RunState::Done,
@@ -625,6 +649,9 @@ mod tests {
             ]
         );
         assert_eq!(run.info().session_id.as_deref(), Some("t1"));
+        let response = serde_json::to_value(run.info()).unwrap();
+        assert_eq!(response["model"], "test-model");
+        assert_eq!(response["effort"], "high");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

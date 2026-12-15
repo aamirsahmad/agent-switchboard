@@ -15,8 +15,9 @@ use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::model::{Agent, flatten};
+use crate::model::{Agent, ModelInfo, flatten};
 use crate::parse::claude::prompt_text;
+use crate::parse::model_info;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Session {
@@ -24,6 +25,8 @@ pub struct Session {
     pub id: String,
     pub title: String,
     pub cwd: String,
+    #[serde(flatten)]
+    pub model_info: Option<ModelInfo>,
     /// Last change, in seconds since the Unix epoch.
     pub updated: u64,
     #[serde(skip)]
@@ -193,6 +196,43 @@ fn tail(path: &Path, max: u64) -> Vec<Value> {
     json_lines(&buf)
 }
 
+/// A long tool result can push the last turn context out of the normal tail.
+/// Walk complete lines backwards, growing the window only for oversized lines.
+fn latest_model(agent: Agent, path: &Path) -> Option<ModelInfo> {
+    let mut file = File::open(path).ok()?;
+    let mut end = file.metadata().ok()?.len();
+    let mut window = TAIL;
+    let mut buf = Vec::new();
+    while end > 0 {
+        let start = end.saturating_sub(window);
+        file.seek(SeekFrom::Start(start)).ok()?;
+        buf.resize((end - start) as usize, 0);
+        file.read_exact(&mut buf).ok()?;
+        let offset = if start == 0 {
+            0
+        } else if let Some(newline) = buf.iter().position(|&b| b == b'\n') {
+            newline + 1
+        } else {
+            window *= 2;
+            continue;
+        };
+        for line in buf[offset..].rsplit(|&b| b == b'\n') {
+            if let Ok(value) = serde_json::from_slice(line)
+                && let Some(info) = model_info(agent, &value)
+            {
+                return Some(info);
+            }
+        }
+        if start + offset as u64 == end {
+            window *= 2;
+        } else {
+            end = start + offset as u64;
+            window = TAIL;
+        }
+    }
+    None
+}
+
 /// Lines that are cut off at the start or the end do not parse, and are dropped.
 fn json_lines(buf: &[u8]) -> Vec<Value> {
     buf.split(|b| *b == b'\n')
@@ -249,6 +289,7 @@ fn read_claude(path: &Path) -> Option<Session> {
     let title = named.or(prompt.map(|p| title_from(&p)))?;
     Some(Session {
         agent: Agent::Claude,
+        model_info: latest_model(Agent::Claude, path),
         id,
         title,
         cwd: cwd?,
@@ -277,6 +318,7 @@ fn read_codex(path: &Path) -> Option<Session> {
     });
     Some(Session {
         agent: Agent::Codex,
+        model_info: latest_model(Agent::Codex, path),
         id: meta["id"].as_str()?.to_string(),
         title: prompt.map_or("(no prompt)".to_string(), |p| title_from(&p)),
         cwd: meta["cwd"].as_str()?.to_string(),
@@ -298,6 +340,7 @@ fn read_agy(path: &Path) -> Option<Session> {
         .map_or(prompt.as_str(), |(inner, _)| inner);
     Some(Session {
         agent: Agent::Agy,
+        model_info: latest_model(Agent::Agy, path),
         id,
         title: title_from(text),
         cwd: String::new(),
@@ -397,6 +440,26 @@ mod tests {
     }
 
     #[test]
+    fn latest_turn_wins_even_before_large_output_and_incomplete_lines() {
+        let path = std::env::temp_dir().join(format!("switchboard-model-{}", std::process::id()));
+        let output = "x".repeat(TAIL as usize * 3);
+        fs::write(
+            &path,
+            format!(
+                r#"{{"type":"turn_context","payload":{{"model":"old","effort":"high"}}}}
+{{"type":"turn_context","payload":{{"model":"new","collaboration_mode":{{"settings":{{"reasoning_effort":"low"}}}}}}}}
+{{"type":"response_item","payload":{{"output":"{output}"}}}}
+{{"type":"turn_context","payload":"#
+            ),
+        )
+        .unwrap();
+        let session = latest_model(Agent::Codex, &path).unwrap();
+        assert_eq!(session.model, "new");
+        assert_eq!(session.effort.as_deref(), Some("low"));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn finds_sessions_of_each_agent() {
         let root = std::env::temp_dir().join(format!("switchboard-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -410,6 +473,12 @@ mod tests {
             concat!(
                 r#"{"type":"user","cwd":"/tmp/app","message":{"content":"fix the login bug"}}"#,
                 "\n",
+                r#"{"type":"assistant","perTurnEffort":"medium","message":{"model":"claude-main"}}"#,
+                "\n",
+                r#"{"type":"assistant","message":{"model":"<synthetic>"}}"#,
+                "\n",
+                r#"{"type":"assistant","isSidechain":true,"message":{"model":"other"}}"#,
+                "\n",
                 r#"{"type":"ai-title","aiTitle":"Login bug fix"}"#,
                 "\n"
             ),
@@ -420,6 +489,10 @@ mod tests {
                 r#"{"type":"session_meta","payload":{"id":"22222222","cwd":"/tmp/api","thread_source":"user"}}"#,
                 "\n",
                 r#"{"type":"event_msg","payload":{"type":"user_message","message":"add a test"}}"#,
+                "\n",
+                r#"{"type":"turn_context","payload":{"model":"test","effort":"high"}}"#,
+                "\n",
+                r#"{"type":"turn_context","payload":{"model":"provider/current"}}"#,
                 "\n"
             ),
         );
@@ -427,6 +500,8 @@ mod tests {
             "agy/brain/33333333/.system_generated/logs/transcript.jsonl",
             concat!(
                 r#"{"step_index":0,"type":"USER_INPUT","content":"<USER_REQUEST>\ncommit and push\n</USER_REQUEST>"}"#,
+                "\n",
+                r#"{"type":"PLANNER_RESPONSE","model":"gemini-test-high"}"#,
                 "\n"
             ),
         );
@@ -435,6 +510,16 @@ mod tests {
             codex: root.join("codex"),
             agy: root.join("agy"),
         });
+        for (agent, model, effort) in [
+            (Agent::Claude, "claude-main", Some("medium")),
+            (Agent::Codex, "provider/current", None),
+            (Agent::Agy, "gemini-test", Some("high")),
+        ] {
+            let session = store.list().into_iter().find(|s| s.agent == agent).unwrap();
+            let json = serde_json::to_value(session).unwrap();
+            assert_eq!(json["model"], model);
+            assert_eq!(json["effort"].as_str(), effort);
+        }
         let mut found: Vec<_> = store
             .list()
             .into_iter()

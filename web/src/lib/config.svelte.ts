@@ -6,15 +6,19 @@ export interface UserConfig {
 	show_thoughts: boolean;
 	show_tools: boolean;
 	group_tools: boolean;
+	pinned_sessions: string[];
 }
 
-export type ConfigPatch = Partial<UserConfig>;
+export type ConfigPatch = Partial<Omit<UserConfig, 'pinned_sessions'>> & {
+	pin?: { key: string; pinned: boolean };
+};
 
 export const DEFAULT_CONFIG: UserConfig = {
 	theme: 'system',
 	show_thoughts: true,
 	show_tools: true,
-	group_tools: true
+	group_tools: true,
+	pinned_sessions: []
 };
 
 export const config = $state<UserConfig>({ ...DEFAULT_CONFIG });
@@ -29,6 +33,7 @@ function assignConfig(next: Partial<UserConfig>) {
 	if (next.show_thoughts !== undefined) config.show_thoughts = next.show_thoughts;
 	if (next.show_tools !== undefined) config.show_tools = next.show_tools;
 	if (next.group_tools !== undefined) config.group_tools = next.group_tools;
+	if (next.pinned_sessions !== undefined) config.pinned_sessions = next.pinned_sessions;
 }
 
 let inFlightLoad: Promise<void> | undefined;

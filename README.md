@@ -9,6 +9,26 @@ agent-switchboard is a web app (PWA) for Claude Code, Codex and agy.
 - **Live view.** A chat shows new messages immediately and stays at the newest message. This also applies when the agent runs in a terminal.
 - **Stop a run.** Stop the agent while it works.
 
+## Overview
+
+Pin sessions from the session list to keep them at the top. Pins are stored on the server.
+**Needs attention** shows new completions and failures. Open the chat or use the check mark to clear an item on this browser.
+Completions you see in an open chat are marked reviewed automatically.
+The bell on each screen links to this list and shows the number of outstanding sessions.
+The app also updates its installed icon badge where supported while the app is visible.
+
+Session rows and chat show the latest model and reasoning effort reported by the agent.
+Open a chat to see the full model identifier. If the agent omits a setting, the app does not
+guess it from the permission mode or the agent's current defaults.
+
+Filter by agent or status, or choose **Pinned**. The status comes from the latest run known to this server:
+**Live**, **Done**, **Failed** or **Stopped**. **Idle** means no run is known, including after a server restart.
+It does not detect processes running in a separate terminal.
+
+Press `Cmd+K` (`Ctrl+K` on Windows or Linux) anywhere after signing in to switch sessions.
+Search by title, agent, directory, model or effort, use the arrow keys and Enter to open a session, or Escape to cancel.
+For full-text search, use the search field on the overview.
+
 ## How it works
 
 The server is one Rust binary. The frontend is a static Svelte app that the server sends to the browser.
@@ -110,7 +130,7 @@ Checks:
 ```bash
 cargo test --manifest-path server/Cargo.toml
 cargo clippy --manifest-path server/Cargo.toml --all-targets
-cd web && pnpm run check
+cd web && pnpm run check && pnpm test
 ```
 
 Environment variables:
@@ -128,14 +148,14 @@ The server refuses a cookie call that changes data if the call comes from anothe
 | Call | Purpose |
 |---|---|
 | `POST /login` | Body `{token}`. Sets the cookie. |
-| `GET /config` | Get saved user preferences (`theme`, `show_thoughts`, `show_tools`, `group_tools`). |
-| `POST /config`, `PUT /config` | Update user preferences (partial JSON body) and persist them on disk. |
+| `GET /config` | Get saved user preferences (`theme`, `show_thoughts`, `show_tools`, `group_tools`, `pinned_sessions`). |
+| `POST /config`, `PUT /config` | Update user preferences (partial JSON body) and persist them on disk. To change one pin, send `{"pin":{"key":"codex:session_id","pinned":true}}`. |
 | `GET /dirs?q=` | List matching server directories for path autocomplete (supports `~` expansion). |
-| `GET /sessions` | List all sessions, newest first. |
+| `GET /sessions` | List all sessions, newest first, with optional `model` and `effort` fields. |
 | `GET /search?q=&agent=` | Search all sessions, or the sessions of one agent. Returns the best sessions first, each with a snippet. |
 | `GET /sessions/{agent}/{id}/events` | Changes of one session file as server-sent events. Each message is `{from, events}`. |
 | `GET /sessions/{agent}/{id}` | Get one session and its events. |
-| `GET /runs` | List the runs of this server process. |
+| `GET /runs` | List the runs of this server process, including `model` and `effort` when reported by the live agent. |
 | `POST /runs` | Start a run. Body `{agent, prompt, mode, session_id?, cwd?}`. |
 | `GET /runs/{id}/events` | Server-sent events of a run. |
 | `POST /runs/{id}/stop` | Stop a run. |

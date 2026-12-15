@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
+	import AttentionBell from '#lib/components/attention-bell.svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { config, configState, updateConfig } from '#lib/config.svelte.js';
 	import { THEMES, type ThemeId } from '#lib/themes.js';
@@ -40,7 +41,8 @@
 		<Button variant="ghost" size="icon-sm" aria-label="Back" onclick={goBack}>
 			<ArrowLeftIcon />
 		</Button>
-		<h1 class="text-sm font-semibold">Settings</h1>
+		<h1 class="mr-auto text-sm font-semibold">Settings</h1>
+		<AttentionBell />
 	</header>
 
 	<div class="mx-auto flex w-full max-w-2xl flex-col gap-6 px-4 py-5">

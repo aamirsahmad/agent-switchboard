@@ -3,6 +3,9 @@
 pub mod agy;
 pub mod claude;
 pub mod codex;
+mod inference;
+
+pub use inference::model_info;
 
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -34,11 +37,15 @@ impl Live {
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
             return Vec::new();
         };
-        match self {
-            Live::Claude(p) => p.feed(&v),
-            Live::Codex(p) => p.feed(&v),
-            Live::Agy(p) => p.feed(&v),
+        let (agent, mut events) = match self {
+            Live::Claude(p) => (Agent::Claude, p.feed(&v)),
+            Live::Codex(p) => (Agent::Codex, p.feed(&v)),
+            Live::Agy(p) => (Agent::Agy, p.feed(&v)),
+        };
+        if let Some(info) = model_info(agent, &v) {
+            events.push(Event::Model(info));
         }
+        events
     }
 }
 

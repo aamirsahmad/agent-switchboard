@@ -611,6 +611,7 @@ mod tests {
                 fs::write(&path, format!("{line}\n")).unwrap();
                 Session {
                     agent: Agent::Claude,
+                    model_info: None,
                     id: id.to_string(),
                     title: title.to_string(),
                     cwd: "/tmp/app".to_string(),

@@ -2,6 +2,8 @@
 	import './layout.css';
 	import { api, auth } from '#lib/api.svelte.js';
 	import { loadConfig } from '#lib/config.svelte.js';
+	import { directory, watchDirectory } from '#lib/directory.svelte.js';
+	import SessionSwitcher from '#lib/components/session-switcher.svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
 	import type { LayoutProps } from './$types';
@@ -10,6 +12,28 @@
 
 	let token = $state('');
 	let error = $state('');
+
+	$effect(() => {
+		if (!auth.required) return watchDirectory();
+	});
+
+	const badgeCount = $derived(auth.required ? 0 : directory.entries && directory.attention.length);
+	$effect(() => {
+		if (badgeCount === undefined) return;
+		// The in-app bell works even if the OS doesn't support or permit badging.
+		const update = badgeCount
+			? navigator.setAppBadge?.(badgeCount)
+			: navigator.clearAppBadge?.();
+		void update?.catch(() => {});
+	});
+
+	function shortcut(event: KeyboardEvent) {
+		if (auth.required || event.isComposing || event.altKey || event.shiftKey) return;
+		if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+			event.preventDefault();
+			if (!event.repeat) directory.switcher = !directory.switcher;
+		}
+	}
 
 	$effect(() => {
 		if (!auth.required) {
@@ -28,6 +52,8 @@
 		}
 	}
 </script>
+
+<svelte:window onkeydowncapture={shortcut} />
 
 {#if auth.required}
 	<main class="mx-auto flex h-dvh max-w-sm flex-col justify-center gap-4 p-6">
@@ -50,4 +76,5 @@
 	</main>
 {:else}
 	{@render children()}
+	<SessionSwitcher />
 {/if}

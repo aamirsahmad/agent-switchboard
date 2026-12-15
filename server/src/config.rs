@@ -1,5 +1,6 @@
 //! User preferences persisted on the server as JSON.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -48,6 +49,8 @@ pub struct UserConfig {
     pub show_tools: bool,
     /// Collapse consecutive tool calls into one expandable summary line.
     pub group_tools: bool,
+    /// Stable "agent:session_id" keys, never process-local run IDs.
+    pub pinned_sessions: BTreeSet<String>,
 }
 
 impl Default for UserConfig {
@@ -57,6 +60,7 @@ impl Default for UserConfig {
             show_thoughts: true,
             show_tools: true,
             group_tools: true,
+            pinned_sessions: BTreeSet::new(),
         }
     }
 }
@@ -67,6 +71,13 @@ pub struct ConfigPatch {
     pub show_thoughts: Option<bool>,
     pub show_tools: Option<bool>,
     pub group_tools: Option<bool>,
+    pub pin: Option<PinChange>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct PinChange {
+    key: String,
+    pinned: bool,
 }
 
 pub fn is_valid_theme(name: &str) -> bool {
@@ -119,6 +130,13 @@ impl ConfigStore {
         }
         if let Some(group_tools) = patch.group_tools {
             next.group_tools = group_tools;
+        }
+        if let Some(pin) = patch.pin {
+            if pin.pinned {
+                next.pinned_sessions.insert(pin.key);
+            } else {
+                next.pinned_sessions.remove(&pin.key);
+            }
         }
         write_atomic(&self.path, &next).map_err(|e| format!("Cannot save config: {e}"))?;
         *guard = next.clone();
@@ -186,6 +204,29 @@ mod tests {
     }
 
     #[test]
+    fn pin_changes_preserve_other_sessions_and_survive_reload() {
+        let path = temp_config("pins");
+        let store = ConfigStore::open(path.clone()).unwrap();
+        for (key, pinned) in [("codex:1", true), ("agy:1", true), ("codex:1", false)] {
+            store
+                .update(ConfigPatch {
+                    pin: Some(PinChange {
+                        key: key.into(),
+                        pinned,
+                    }),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let reloaded = ConfigStore::open(path.clone()).unwrap();
+        assert_eq!(
+            reloaded.get().pinned_sessions,
+            BTreeSet::from(["agy:1".into()])
+        );
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
     fn rejects_unknown_theme() {
         let path = temp_config("invalid-theme");
         let store = ConfigStore::open(path.clone()).unwrap();
@@ -212,6 +253,7 @@ mod tests {
                 show_thoughts: true,
                 show_tools: true,
                 group_tools: true,
+                pinned_sessions: BTreeSet::new(),
             }
         );
         let _ = fs::remove_dir_all(path.parent().unwrap());

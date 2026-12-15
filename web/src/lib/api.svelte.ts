@@ -22,12 +22,18 @@ export interface Block {
 
 export type AgentEvent =
 	| { type: 'session'; session_id: string }
+	| ({ type: 'model' } & ModelInfo)
 	| ({ type: 'block' } & Block)
 	| { type: 'delta'; id: string; kind: Kind; text: string }
 	| { type: 'tool_result'; id: string; output: string; error: boolean }
 	| { type: 'status'; state: RunState; detail: string | null };
 
-export interface Session {
+export interface ModelInfo {
+	model?: string;
+	effort?: string;
+}
+
+export interface Session extends ModelInfo {
 	agent: Agent;
 	id: string;
 	title: string;
@@ -50,13 +56,14 @@ export interface SearchResult {
 	indexing: boolean;
 }
 
-export interface Run {
+export interface Run extends ModelInfo {
 	id: number;
 	agent: Agent;
 	session_id: string | null;
 	cwd: string;
 	prompt: string;
 	state: RunState;
+	detail?: string;
 	/** Number of transcript events that the session had before this run. */
 	base: number;
 	started: number;

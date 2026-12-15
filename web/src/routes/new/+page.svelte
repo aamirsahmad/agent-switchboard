@@ -6,9 +6,10 @@
 		shortPath,
 		type Agent,
 		type Mode,
-		type Run,
-		type Session
+		type Run
 	} from '#lib/api.svelte.js';
+	import AttentionBell from '#lib/components/attention-bell.svelte';
+	import { directory } from '#lib/directory.svelte.js';
 	import AgentDot from '#lib/components/agent-dot.svelte';
 	import Composer from '#lib/components/composer.svelte';
 	import DirInput from '#lib/components/dir-input.svelte';
@@ -17,15 +18,10 @@
 
 	let agent = $state<Agent>((localStorage.getItem('agent') as Agent | null) ?? 'claude');
 	let cwd = $state(shortPath(localStorage.getItem('cwd') ?? ''));
-	let dirs = $state<string[]>([]);
 	let error = $state('');
 
 	// Offer the directories of the saved sessions, newest first.
-	$effect(() => {
-		api<Session[]>('/sessions')
-			.then((list) => (dirs = [...new Set(list.map((s) => s.cwd).filter(Boolean))].slice(0, 50)))
-			.catch(() => {});
-	});
+	const dirs = $derived([...new Set(directory.entries?.map((s) => s.cwd).filter(Boolean))].slice(0, 50));
 
 	async function start(prompt: string, mode: Mode) {
 		error = '';
@@ -47,7 +43,8 @@
 >
 	<header class="flex items-center gap-2">
 		<Button href="/" variant="ghost" size="icon-sm" aria-label="Back to sessions"><ArrowLeftIcon /></Button>
-		<h1 class="text-lg font-semibold">New session</h1>
+		<h1 class="mr-auto text-lg font-semibold">New session</h1>
+		<AttentionBell />
 	</header>
 
 	<section class="flex flex-col gap-2">
